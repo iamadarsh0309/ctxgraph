@@ -285,11 +285,13 @@ audit:
   max_fan_in: 30
   dead_code_ignore:
     - main
+    - init
     - __main__
     - __init__
     - constructor
     - default
     - handler
+    - Error
   dead_code_ignore_patterns: []
   include_tests: false
 
@@ -470,7 +472,10 @@ src/ctxgraph/
 
 - Resolution is static and heuristic. Dynamic dispatch, reflection, dependency
   injection, and framework conventions may leave calls unresolved; confidence values
-  and unresolved counters are recorded rather than guessed silently.
+  and unresolved counters are recorded rather than guessed silently. Go receiver and
+  field inference follows constructor-shaped assignments and declared parameter,
+  field, constant, and local types; calls through unknown or third-party receivers are
+  classified as external instead of being guessed.
 - Dead-code detection is intentionally conservative but still heuristic: symbols
   reached only through dynamic mechanisms can appear dead.
 - Token estimates are approximations, not model-specific tokenizer counts.

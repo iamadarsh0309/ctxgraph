@@ -720,6 +720,16 @@ class GraphStore:
               AND in_degree = 0
               AND (is_test = 0 OR ?)
               AND COALESCE(json_extract(metadata, '$.abstract'), 0) = 0
+              AND NOT (
+                kind = 'interface' AND EXISTS (
+                  SELECT 1
+                  FROM edges e
+                  JOIN nodes child ON child.id = e.target_id
+                  WHERE e.kind = 'CONTAINS'
+                    AND e.source_id = nodes.id
+                    AND child.in_degree > 0
+                )
+              )
             ORDER BY file_path, start_line
             """,
             (1 if include_tests else 0,),

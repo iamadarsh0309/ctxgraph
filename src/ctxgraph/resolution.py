@@ -51,7 +51,15 @@ BUILTIN_CALLS = {
     "expect", "describe", "it", "test", "beforeEach", "afterEach", "beforeAll",
     "afterAll", "jest", "vi", "cy", "render", "screen", "fireEvent", "waitFor",
     "make", "new", "append", "copy", "delete", "close", "panic", "recover",
-    "complex", "real", "imag", "cap", "println",
+    "complex", "real", "imag", "cap", "println", "clear",
+}
+
+# Go conversions and builtins that are not repository symbols.  Kept separate
+# from BUILTIN_CALLS so a first-party declaration can still win during lookup.
+GO_BUILTIN_CALLS = BUILTIN_CALLS | {
+    "string", "rune", "byte", "int8", "int16", "int32", "int64",
+    "uint", "uint8", "uint16", "uint32", "uint64", "uintptr", "float32",
+    "float64", "complex64", "complex128", "bool", "error", "any",
 }
 
 _PAREN_RE = re.compile(r"\([^()]*\)")
@@ -146,10 +154,17 @@ class Resolver:
         }
         self.py_module_to_files: dict[str, list[str]] = {}
         self.go_module: str | None = None
+        self.go_package_files: dict[str, list[str]] = {}
+        self.go_const_types: dict[tuple[str, str], str] = {}
+        self.go_external_aliases: set[str] = set()
+        self.go_implementations: dict[str, list[str]] = {}
         self.stats = {
             "raw_calls": 0,
             "resolved_calls": 0,
             "unresolved_calls": 0,
+            "external_calls": 0,
+            "builtin_calls": 0,
+            "ignored_calls": 0,
             "resolved_imports": 0,
             "unresolved_imports": 0,
             "resolved_inherits": 0,
@@ -166,8 +181,10 @@ class Resolver:
         self._build_indices()
         self._build_python_module_map()
         self._read_go_module()
+        self._build_go_package_map()
         self._resolve_imports()
         self._resolve_type_edges()
+        self._resolve_go_implementations()
         self._resolve_calls()
         self._add_dependency_edges()
         self._add_test_edges()
@@ -265,6 +282,26 @@ class Resolver:
             except OSError:
                 pass
 
+    def _build_go_package_map(self) -> None:
+        for path, payload in self.payloads.items():
+            if payload.language != "go":
+                continue
+            directory = posixpath.dirname(path) or "."
+            self.go_package_files.setdefault(directory, []).append(path)
+            file_node = self.nodes.get(path)
+            if file_node is None:
+                continue
+            const_types = file_node.metadata.get("const_types")
+            if isinstance(const_types, dict):
+                for name, type_ref in const_types.items():
+                    self.go_const_types[(directory, str(name))] = str(type_ref)
+
+    def _go_import_alias(self, metadata: dict, module: str) -> str:
+        for item in metadata.get("names") or []:
+            if isinstance(item, dict) and item.get("alias"):
+                return str(item["alias"])
+        return module.rsplit("/", 1)[-1]
+
     # -- imports ----------------------------------------------------------
     def _resolve_imports(self) -> None:
         raw_imports = [
@@ -300,6 +337,10 @@ class Resolver:
 
             targets = [t for t in dict.fromkeys(targets) if t in self.file_paths]
             if not targets:
+                if language == "go":
+                    alias = self._go_import_alias(metadata, str(metadata.get("module") or ""))
+                    if alias and alias not in {"_", "."}:
+                        self.go_external_aliases.add(alias)
                 self.stats["unresolved_imports"] += 1
                 continue
             self.stats["resolved_imports"] += 1
@@ -576,6 +617,215 @@ class Resolver:
             local = module.rsplit("/", 1)[-1]
         context.add(ImportBinding(local, targets, None, "go_package"))
 
+    # -- Go receiver / field type inference ------------------------------
+    def _normalize_go_type(self, value: str) -> str:
+        text = re.sub(r"\s+", "", value or "")
+        text = text.strip("*&")
+        while text.startswith("[]"):
+            text = text[2:]
+        text = re.sub(r"^\[[^\]]*\]", "", text)
+        if text.startswith("..."):
+            text = text[3:]
+        if text.startswith("map["):
+            depth = 0
+            for index, char in enumerate(text):
+                if char == "[":
+                    depth += 1
+                elif char == "]":
+                    depth -= 1
+                    if depth == 0:
+                        text = text[index + 1 :]
+                        break
+            text = text.strip("*&")
+        text = re.sub(r"\[[^\]]*\]$", "", text)
+        text = text.strip("*&")
+        if text.startswith(("chan", "func", "struct", "interface")):
+            return ""
+        if not re.match(r"^[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*$", text):
+            return ""
+        return text
+
+    def _resolve_go_type(self, source: Node, type_ref: str) -> Node | None:
+        ref = self._normalize_go_type(type_ref)
+        if not ref:
+            return None
+        parts = ref.split(".")
+        name = parts[-1]
+        if len(parts) > 1:
+            qualifier = ".".join(parts[:-1])
+            context = self.contexts.get(source.file_path)
+            if context is not None:
+                for binding in context.bindings.get(qualifier, []):
+                    found = self._find_in_targets(
+                        binding.targets, name, TYPE_KINDS, source
+                    )
+                    if found is not None:
+                        return found
+            if qualifier != source.metadata.get("package"):
+                return None
+        names = {name}
+        if name:
+            names.add(name[0].lower() + name[1:])
+            names.add(name[0].upper() + name[1:])
+        directory = posixpath.dirname(source.file_path) or "."
+        for path in self.go_package_files.get(directory, []):
+            for node in self.by_file.get(path, []):
+                if node.kind in TYPE_KINDS and node.name in names:
+                    return node
+        candidates = [
+            n
+            for candidate_name in names
+            for n in self.by_name.get(candidate_name, [])
+            if n.kind in TYPE_KINDS
+        ]
+        if len(candidates) == 1:
+            return candidates[0]
+        return None
+
+    def _go_root_type(self, source: Node, name: str) -> str | None:
+        metadata = source.metadata
+        if metadata.get("receiver_var") == name and metadata.get("receiver"):
+            return str(metadata["receiver"])
+        for key in ("param_types", "local_types"):
+            mapping = metadata.get(key)
+            if isinstance(mapping, dict) and mapping.get(name):
+                return str(mapping[name])
+        directory = posixpath.dirname(source.file_path) or "."
+        const_type = self.go_const_types.get((directory, name))
+        if const_type:
+            return const_type
+        return None
+
+    def _resolve_go_chain(
+        self, source: Node, ref: str, allowed: set[NodeKind]
+    ) -> Resolved | None:
+        segments = ref.split(".")
+        if len(segments) < 2:
+            return None
+        root_type = self._go_root_type(source, segments[0])
+        if root_type:
+            current = self._resolve_go_type(source, root_type)
+            index = 1
+        else:
+            # Package-qualified type method, e.g. ``Service.Run``.
+            current = self._resolve_go_type(source, ".".join(segments[:2]))
+            index = 2
+        if current is None:
+            return None
+        for segment in segments[index:-1]:
+            fields = current.metadata.get("fields")
+            field_type = fields.get(segment) if isinstance(fields, dict) else None
+            if not field_type:
+                return None
+            current = self._resolve_go_type(source, str(field_type))
+            if current is None:
+                return None
+        found = self._find_method(current, segments[-1], allowed)
+        if found is None:
+            return None
+        confidence = 0.9 if root_type else 0.85
+        strategy = "go-receiver" if root_type else "go-package-type-method"
+        return Resolved(found, confidence, strategy)
+
+    def _is_external_go_ref(self, source: Node, ref: str) -> bool:
+        first = ref.split(".", 1)[0]
+        if first in self.go_external_aliases:
+            return True
+        type_ref = self._go_root_type(source, first)
+        if not type_ref:
+            return False
+        normalized = self._normalize_go_type(type_ref)
+        if not normalized:
+            return False
+        if "." in normalized:
+            qualifier = normalized.rsplit(".", 1)[0]
+            if qualifier in self.go_external_aliases:
+                return True
+            context = self.contexts.get(source.file_path)
+            if context is None or qualifier not in context.bindings:
+                return qualifier != source.metadata.get("package")
+            return False
+        return self._resolve_go_type(source, normalized) is None
+
+    def _enclosing_interface(self, method: Node) -> Node | None:
+        if "." not in method.qualname:
+            return None
+        parent = method.qualname.rsplit(".", 1)[0]
+        for candidate in self.by_file_qualname.get((method.file_path, parent), []):
+            if candidate.kind is NodeKind.INTERFACE:
+                return candidate
+        return None
+
+    def _resolve_go_implementations(self) -> None:
+        methods_by_receiver: dict[tuple[str, str], set[str]] = {}
+        for node in self.nodes.values():
+            if node.kind is not NodeKind.METHOD:
+                continue
+            receiver = node.metadata.get("receiver")
+            if not receiver:
+                continue
+            directory = posixpath.dirname(node.file_path) or "."
+            methods_by_receiver.setdefault(
+                (directory, str(receiver)), set()
+            ).add(node.name)
+
+        interfaces = [
+            node
+            for node in self.nodes.values()
+            if node.kind is NodeKind.INTERFACE
+            and node.metadata.get("language") == "go"
+        ]
+        structs = [
+            node
+            for node in self.nodes.values()
+            if node.kind is NodeKind.CLASS
+            and node.metadata.get("go_kind") == "struct"
+        ]
+        for interface in interfaces:
+            interface_methods = {
+                node.name
+                for node in self.by_file.get(interface.file_path, [])
+                if node.kind is NodeKind.METHOD
+                and node.qualname.startswith(interface.qualname + ".")
+            }
+            if not interface_methods:
+                continue
+            for struct in structs:
+                directory = posixpath.dirname(struct.file_path) or "."
+                struct_methods = methods_by_receiver.get(
+                    (directory, struct.name), set()
+                )
+                if not struct_methods or not interface_methods <= struct_methods:
+                    continue
+                self._add_edge(
+                    struct.id,
+                    EdgeKind.IMPLEMENTS,
+                    interface.id,
+                    metadata={
+                        "strategy": "go-structural",
+                        "confidence": 0.8,
+                    },
+                )
+                self.go_implementations.setdefault(interface.id, []).append(struct.id)
+
+    def _go_interface_dispatch_targets(
+        self, interface: Node, member: str, source: Node
+    ) -> list[Node]:
+        targets: list[Node] = []
+        for implementation_id in self.go_implementations.get(interface.id, []):
+            implementation = self.nodes.get(implementation_id)
+            if implementation is None:
+                continue
+            found = self._find_method(implementation, member, CALLABLE_KINDS)
+            if found is None:
+                continue
+            # Production code cannot call a test-only implementation.  Test
+            # code may dispatch to both production and test implementations.
+            if found.is_test and not source.is_test:
+                continue
+            targets.append(found)
+        return targets
+
     # -- inheritance ------------------------------------------------------
     def _resolve_type_edges(self) -> None:
         for pf in self.payloads.values():
@@ -614,11 +864,27 @@ class Resolver:
                 source = self.nodes.get(edge.source_id)
                 if source is None:
                     continue
+                ref = normalize_ref(edge.target_ref)
+                if not ref:
+                    self.stats["ignored_calls"] += 1
+                    continue
                 resolved = self._resolve_ref(
                     source, edge.target_ref, allowed=CALLABLE_KINDS
                 )
                 if resolved is None:
-                    self.stats["unresolved_calls"] += 1
+                    if edge.metadata.get("callback"):
+                        # Speculative method-value references are only useful
+                        # when they resolve; field/constant selectors are not.
+                        self.stats["ignored_calls"] += 1
+                    elif ref in GO_BUILTIN_CALLS or ref.split(".", 1)[0] in GO_BUILTIN_CALLS:
+                        self.stats["builtin_calls"] += 1
+                    elif (
+                        source.metadata.get("language") == "go"
+                        and self._is_external_go_ref(source, ref)
+                    ):
+                        self.stats["external_calls"] += 1
+                    else:
+                        self.stats["unresolved_calls"] += 1
                     continue
                 if resolved.node.id == source.id and normalize_ref(
                     edge.target_ref
@@ -626,16 +892,37 @@ class Resolver:
                     self.stats["unresolved_calls"] += 1
                     continue
                 self.stats["resolved_calls"] += 1
+                metadata = {
+                    **edge.metadata,
+                    "confidence": resolved.confidence,
+                    "strategy": resolved.strategy,
+                }
                 self._add_edge(
                     source.id,
                     EdgeKind.CALLS,
                     resolved.node.id,
-                    metadata={
-                        **edge.metadata,
-                        "confidence": resolved.confidence,
-                        "strategy": resolved.strategy,
-                    },
+                    metadata=metadata,
                 )
+                # Go interfaces are satisfied structurally.  A call through an
+                # interface should also mark the concrete implementations.
+                if resolved.node.kind is NodeKind.METHOD:
+                    interface = self._enclosing_interface(resolved.node)
+                    if interface is not None:
+                        for target in self._go_interface_dispatch_targets(
+                            interface, resolved.node.name, source
+                        ):
+                            if target.id == resolved.node.id or target.id == source.id:
+                                continue
+                            self._add_edge(
+                                source.id,
+                                EdgeKind.CALLS,
+                                target.id,
+                                metadata={
+                                    **edge.metadata,
+                                    "confidence": 0.72,
+                                    "strategy": "go-interface-dispatch",
+                                },
+                            )
 
     def _resolve_ref(
         self,
@@ -700,6 +987,11 @@ class Resolver:
             for candidate in self.by_file.get(source.file_path, []):
                 if candidate.qualname == ref and candidate.kind in allowed:
                     return Resolved(candidate, 0.95, "same-file-qualname")
+            # Go receiver variables and struct fields (``h.svc.Create``).
+            if source.metadata.get("language") == "go":
+                found = self._resolve_go_chain(source, ref, allowed)
+                if found is not None:
+                    return found
             # Language builtins win only when no local/imported symbol matched.
             if first in BUILTIN_CALLS or ref in BUILTIN_CALLS:
                 return None
@@ -1000,9 +1292,19 @@ class Resolver:
                 EdgeKind.IMPLEMENTS,
             }:
                 continue
+            if (
+                edge.kind is EdgeKind.IMPLEMENTS
+                and edge.metadata.get("strategy") == "go-structural"
+            ):
+                # Go satisfies interfaces structurally without importing them.
+                # The implementation does not actually depend on the interface's
+                # file, so counting it would create phantom package cycles.
+                continue
             source = self.nodes.get(edge.source_id)
             target = self.nodes.get(edge.target_id)
             if source is None or target is None or source.file_path == target.file_path:
+                continue
+            if not source.is_test and target.is_test:
                 continue
             source_file = self.nodes.get(source.file_path)
             target_file = self.nodes.get(target.file_path)

@@ -196,3 +196,60 @@ def test_go_test_detection():
     )
     node = next(node for node in parsed.nodes if node.name == "TestRun")
     assert node.kind is NodeKind.TEST
+
+
+def test_go_metadata_for_fields_params_locals_constants_and_callbacks():
+    source = b'''package pkg
+
+import "context"
+
+type Status string
+
+const (
+    Ready Status = "ready"
+)
+
+type Repo interface {
+    Save(ctx context.Context) error
+}
+
+type Service struct {
+    repo Repo
+    Name string
+}
+
+func NewService(repo Repo) *Service {
+    return &Service{repo: repo}
+}
+
+func (s *Service) Run(ctx context.Context) error {
+    svc := NewService(s.repo)
+    _ = svc
+    return s.repo.Save(ctx)
+}
+
+func register(fn func(context.Context) error) {}
+
+func setup(s *Service) {
+    register(s.Run)
+}
+'''
+    parsed = parse_file("pkg/service.go", source)
+    nodes = {node.id: node for node in parsed.nodes}
+
+    assert parsed.nodes[0].metadata["const_types"] == {"Ready": "Status"}
+    service = nodes["pkg/service.go::Service"]
+    assert service.metadata["fields"]["repo"] == "Repo"
+    assert service.metadata["fields"]["Name"] == "string"
+
+    run = nodes["pkg/service.go::Service.Run"]
+    assert run.metadata["receiver_var"] == "s"
+    assert run.metadata["param_types"]["ctx"] == "context.Context"
+    assert run.metadata["local_types"]["svc"] == "Service"
+
+    callbacks = {
+        (edge.source_id, edge.target_ref)
+        for edge in parsed.edges
+        if edge.kind is EdgeKind.CALLS and edge.metadata.get("callback")
+    }
+    assert ("pkg/service.go::setup", "s.Run") in callbacks

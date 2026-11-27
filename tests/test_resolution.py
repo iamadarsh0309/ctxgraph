@@ -139,6 +139,148 @@ def test_python_package_reexport_resolves_class_and_method_call():
     ) in calls
 
 
+def test_go_receivers_fields_callbacks_and_interface_dispatch():
+    resolution = _resolve(
+        {
+            "service/service.go": b"""package service
+
+import "context"
+
+type Repository interface {
+    Save(ctx context.Context) error
+}
+
+type Service struct {
+    repo Repository
+}
+
+func NewService(repo Repository) *Service {
+    return &Service{repo: repo}
+}
+
+func (s *Service) Run(ctx context.Context) error {
+    return s.repo.Save(ctx)
+}
+""",
+            "service/service_test.go": b"""package service
+
+import (
+    "context"
+    "testing"
+)
+
+type mockRepo struct{}
+
+func (m *mockRepo) Save(ctx context.Context) error { return nil }
+
+type helper struct{}
+
+func (h *helper) Save(ctx context.Context) error { return nil }
+
+func newHelper() *helper { return &helper{} }
+
+func TestRun(t *testing.T) {
+    svc := NewService(&mockRepo{})
+    _ = svc.Run(context.Background())
+}
+
+func TestHelper(t *testing.T) {
+    h := newHelper()
+    _ = h.Save(context.Background())
+}
+""",
+            "repository/repo.go": b"""package repository
+
+import (
+    "context"
+
+    "example.com/demo/service"
+)
+
+type Repository struct{}
+
+func (r *Repository) Save(ctx context.Context) error { return nil }
+
+var _ service.Repository = (*Repository)(nil)
+""",
+            "handler/handler.go": b"""package handler
+
+import (
+    "context"
+
+    "example.com/demo/service"
+)
+
+type Handler struct {
+    svc *service.Service
+}
+
+func NewHandler(svc *service.Service) *Handler {
+    return &Handler{svc: svc}
+}
+
+func (h *Handler) Run(ctx context.Context) error {
+    return h.svc.Run(ctx)
+}
+""",
+            "handler/router.go": b"""package handler
+
+import "context"
+
+func register(fn func(context.Context) error) {}
+
+func NewRouter(h *Handler) {
+    register(h.Run)
+}
+""",
+        }
+    )
+    calls = {
+        (edge.source_id, edge.target_id, edge.metadata.get("strategy"))
+        for edge in resolution.edges
+        if edge.kind is EdgeKind.CALLS
+    }
+    assert (
+        "service/service.go::Service.Run",
+        "service/service.go::Repository.Save",
+        "go-receiver",
+    ) in calls
+    assert (
+        "service/service.go::Service.Run",
+        "repository/repo.go::Repository.Save",
+        "go-interface-dispatch",
+    ) in calls
+    assert (
+        "handler/handler.go::Handler.Run",
+        "service/service.go::Service.Run",
+        "go-receiver",
+    ) in calls
+    assert (
+        "handler/router.go::NewRouter",
+        "handler/handler.go::Handler.Run",
+        "go-receiver",
+    ) in calls
+    # Production code must not dispatch into test-only implementations.
+    assert not any(
+        source == "service/service.go::Service.Run"
+        and target.startswith("service/service_test.go::")
+        for source, target, _ in calls
+    )
+    # Test calls resolve through constructor-inferred local types.
+    assert (
+        "service/service_test.go::TestRun",
+        "service/service.go::Service.Run",
+        "go-receiver",
+    ) in calls
+    # Unexported constructor names infer the unexported type (``newHelper``
+    # returns ``*helper``, not ``*Helper``).
+    assert (
+        "service/service_test.go::TestHelper",
+        "service/service_test.go::helper.Save",
+        "go-receiver",
+    ) in calls
+
+
 def test_python_relative_imports_calls_tests_and_deprecations(built_repo: Path):
     with GraphStore.for_project(built_repo) as store:
         edges = {

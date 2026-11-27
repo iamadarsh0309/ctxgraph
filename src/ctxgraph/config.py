@@ -26,12 +26,14 @@ class AuditConfig:
     dead_code_ignore: list[str] = field(
         default_factory=lambda: [
             "main",
+            "init",
             "__main__",
             "__init__",
             "constructor",
             "default",
             "handler",
             "lambda_handler",
+            "Error",
         ]
     )
     dead_code_ignore_patterns: list[str] = field(default_factory=list)
@@ -95,11 +97,13 @@ audit:
   max_fan_in: 30
   dead_code_ignore:
     - main
+    - init
     - __main__
     - __init__
     - constructor
     - default
     - handler
+    - Error
   include_tests: false
 
 # Additional gitignore-style patterns, on top of .gitignore/.ctxgraphignore.

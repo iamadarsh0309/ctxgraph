@@ -185,3 +185,34 @@ def test_audit_query_helpers_see_architecture(built_repo: Path):
             reference.target["id"] == "app/legacy.py::old_api"
             for reference in report.deprecated_references
         )
+
+
+def test_dead_code_treats_called_interface_methods_and_entrypoints_as_used(
+    tmp_path: Path, repo_writer
+):
+    root = repo_writer(
+        tmp_path / "go_iface",
+        {
+            "go.mod": "module example.com/iface\n\ngo 1.21\n",
+            "pkg/pkg.go": (
+                "package pkg\n"
+                "\n"
+                "type Reader interface { Read() int }\n"
+                "\n"
+                "func Consume(r Reader) int { return r.Read() }\n"
+                "\n"
+                "type Boom struct{}\n"
+                "\n"
+                "func (b *Boom) Error() string { return \"boom\" }\n"
+                "\n"
+                "func init() {}\n"
+            ),
+        },
+    )
+    build_project(root)
+    with GraphStore.for_project(root) as store:
+        report = run_audit(store, load_rules(root))
+    dead = {node.qualname for node in report.dead_code}
+    assert "Reader" not in dead
+    assert "Boom.Error" not in dead
+    assert "init" not in dead

@@ -51,6 +51,166 @@ def _receiver_type(source: bytes, receiver) -> tuple[str | None, bool]:
     return None, pointer
 
 
+def _receiver_name(source: bytes, receiver) -> str | None:
+    if receiver is None:
+        return None
+    for declaration in receiver.named_children:
+        name = declaration.child_by_field_name("name")
+        if name is not None and name.type == "identifier":
+            return text_of(source, name)
+    return None
+
+
+def _type_text(source: bytes, node) -> str:
+    return compact_text(text_of(source, node), 200)
+
+
+def _parameter_types(source: bytes, parameters) -> dict[str, str]:
+    """Map Go parameter names to their declared type text."""
+
+    result: dict[str, str] = {}
+    if parameters is None:
+        return result
+    for declaration in parameters.named_children:
+        if declaration.type not in {
+            "parameter_declaration",
+            "variadic_parameter_declaration",
+        }:
+            continue
+        type_node = declaration.child_by_field_name("type")
+        if type_node is None:
+            continue
+        type_name = _type_text(source, type_node)
+        if not type_name:
+            continue
+        for child in declaration.named_children:
+            if child is type_node:
+                continue
+            if child.type == "identifier":
+                result[text_of(source, child)] = type_name
+    return result
+
+
+def _field_types(source: bytes, struct_node) -> dict[str, str]:
+    """Map struct field names to their declared type text."""
+
+    result: dict[str, str] = {}
+    fields = next(
+        (c for c in struct_node.named_children if c.type == "field_declaration_list"),
+        None,
+    )
+    if fields is None:
+        return result
+    for field in fields.named_children:
+        if field.type != "field_declaration":
+            continue
+        type_node = field.child_by_field_name("type")
+        if type_node is None:
+            continue
+        type_name = _type_text(source, type_node)
+        if not type_name:
+            continue
+        names = [
+            text_of(source, child)
+            for child in field.named_children
+            if child.type in {"field_identifier", "identifier"}
+        ]
+        if not names:
+            # Embedded field: ``Base`` is addressable as ``value.Base``.
+            embedded = simplify_callee(type_name).lstrip("*")
+            embedded = embedded.rsplit(".", 1)[-1]
+            if embedded:
+                names = [embedded]
+        for name in names:
+            result[name] = type_name
+    return result
+
+
+def _infer_expr_type(source: bytes, expr) -> str | None:
+    """Infer the type of a short variable declaration initializer.
+
+    Only constructor-shaped expressions are considered so the heuristic stays
+    conservative: ``NewService(...)``, ``pkg.NewService(...)``, ``Type{...}``,
+    ``&Type{...}``, and ``new(Type)``.
+    """
+
+    if expr.type == "call_expression":
+        function = expr.child_by_field_name("function")
+        if function is None:
+            return None
+        function_text = simplify_callee(text_of(source, function))
+        if not function_text:
+            return None
+        name = function_text.rsplit(".", 1)[-1]
+        if name.startswith(("New", "new")) and len(name) > 3 and name[3].isupper():
+            prefix = function_text.rsplit(".", 1)[0] + "." if "." in function_text else ""
+            return prefix + name[3:]
+        if name == "new":
+            arguments = expr.child_by_field_name("arguments")
+            if arguments is not None and arguments.named_children:
+                return _type_text(source, arguments.named_children[0])
+        return None
+    if expr.type == "unary_expression":
+        for child in expr.named_children:
+            inferred = _infer_expr_type(source, child)
+            if inferred:
+                return inferred
+        return None
+    if expr.type == "composite_literal":
+        type_node = expr.child_by_field_name("type")
+        return _type_text(source, type_node) if type_node is not None else None
+    return None
+
+
+def _local_types(source: bytes, body) -> dict[str, str]:
+    """Map local variables declared with an inferable constructor/type."""
+
+    result: dict[str, str] = {}
+    if body is None:
+        return result
+    for node in walk_scope(body, GO_SCOPE_SKIP):
+        if node.type == "short_var_declaration":
+            left = node.child_by_field_name("left")
+            right = node.child_by_field_name("right")
+            if left is None or right is None:
+                continue
+            names = [
+                text_of(source, child)
+                for child in left.named_children
+                if child.type == "identifier"
+            ]
+            expressions = list(right.named_children)
+            if len(names) != len(expressions):
+                continue
+            for name, expr in zip(names, expressions):
+                inferred = _infer_expr_type(source, expr)
+                if inferred:
+                    result[name] = inferred
+        elif node.type == "var_declaration":
+            for spec in node.named_children:
+                if spec.type != "var_spec":
+                    continue
+                type_node = spec.child_by_field_name("type")
+                if type_node is None:
+                    continue
+                type_name = _type_text(source, type_node)
+                if not type_name:
+                    continue
+                for child in spec.named_children:
+                    if child is type_node:
+                        continue
+                    if child.type == "identifier":
+                        result[text_of(source, child)] = type_name
+    return result
+
+
+_REF_LIKE_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*$")
+
+
+def _is_ref_like(value: str) -> bool:
+    return bool(_REF_LIKE_RE.match(value))
+
+
 class GoAdapter(LanguageAdapter):
     language = "go"
     extensions = (".go",)
@@ -80,6 +240,8 @@ class GoAdapter(LanguageAdapter):
                 continue
             if child.type == "import_declaration":
                 self._add_imports(child, builder)
+            elif child.type == "const_declaration":
+                self._add_constants(child, builder)
             elif child.type == "type_declaration":
                 self._add_types(child, builder)
             elif child.type == "function_declaration":
@@ -122,6 +284,21 @@ class GoAdapter(LanguageAdapter):
                     "statement": compact_text(text_of(builder.source, spec)),
                 },
             )
+
+    # -- constants --------------------------------------------------------
+    def _add_constants(self, declaration, builder: FileBuilder) -> None:
+        types = builder.file_node.metadata.setdefault("const_types", {})
+        for spec in declaration.named_children:
+            if spec.type != "const_spec":
+                continue
+            name_node = spec.child_by_field_name("name")
+            type_node = spec.child_by_field_name("type")
+            if name_node is None or type_node is None:
+                continue
+            name = text_of(builder.source, name_node)
+            type_name = _type_text(builder.source, type_node)
+            if name and type_name:
+                types[name] = type_name
 
     # -- types ------------------------------------------------------------
     def _add_types(self, declaration, builder: FileBuilder) -> None:
@@ -176,7 +353,11 @@ class GoAdapter(LanguageAdapter):
             signature=signature,
             docstring=leading,
             body=text_of(builder.source, spec.parent or spec),
-            metadata={"go_kind": "struct", "is_exported": name[:1].isupper()},
+            metadata={
+                "go_kind": "struct",
+                "is_exported": name[:1].isupper(),
+                "fields": _field_types(builder.source, type_node),
+            },
         )
         builder.contains(builder.file_node, node)
         builder.add_deprecation(node, [], leading)
@@ -285,6 +466,7 @@ class GoAdapter(LanguageAdapter):
             and name.startswith(("Test", "Benchmark", "Example", "Fuzz"))
             else NodeKind.FUNCTION
         )
+        parameters = node.child_by_field_name("parameters")
         fn = builder.add_node(
             kind=kind,
             name=name,
@@ -295,7 +477,12 @@ class GoAdapter(LanguageAdapter):
             signature=signature,
             docstring=leading,
             body=text_of(builder.source, node),
-            metadata={"is_exported": name[:1].isupper(), "package": builder.file_node.metadata.get("package")},
+            metadata={
+                "is_exported": name[:1].isupper(),
+                "package": builder.file_node.metadata.get("package"),
+                "param_types": _parameter_types(builder.source, parameters),
+                "local_types": _local_types(builder.source, body),
+            },
         )
         builder.contains(parent, fn)
         builder.add_deprecation(fn, [], leading)
@@ -309,6 +496,7 @@ class GoAdapter(LanguageAdapter):
             return
         name = text_of(builder.source, name_node)
         receiver_name, pointer = _receiver_type(builder.source, receiver) if receiver is not None else (None, False)
+        receiver_var = _receiver_name(builder.source, receiver)
         qualname = f"{receiver_name}.{name}" if receiver_name else name
         body = node.child_by_field_name("body")
         signature = signature_before(builder.source, node, body, strip_brace=True)
@@ -331,9 +519,14 @@ class GoAdapter(LanguageAdapter):
             body=text_of(builder.source, node),
             metadata={
                 "receiver": receiver_name,
+                "receiver_var": receiver_var,
                 "pointer_receiver": pointer,
                 "is_exported": name[:1].isupper(),
                 "package": builder.file_node.metadata.get("package"),
+                "param_types": _parameter_types(
+                    builder.source, node.child_by_field_name("parameters")
+                ),
+                "local_types": _local_types(builder.source, body),
             },
         )
         builder.contains(parent, method)
@@ -362,7 +555,8 @@ class GoAdapter(LanguageAdapter):
                 if fn is None:
                     continue
                 ref = simplify_callee(text_of(builder.source, fn))
-                if not ref:
+                if not _is_ref_like(ref):
+                    # Type conversions and function literals are not symbol calls.
                     continue
                 builder.add_edge(
                     source_node,
@@ -372,12 +566,34 @@ class GoAdapter(LanguageAdapter):
                     confidence=0.9,
                     metadata={"raw": compact_text(text_of(builder.source, fn), 160)},
                 )
+                # Method values passed as arguments are real references, e.g.
+                # ``r.GET("/health", h.Health)``.  They do not appear as call
+                # expressions but they keep handlers reachable.
+                arguments = node.child_by_field_name("arguments")
+                if arguments is not None:
+                    for argument in arguments.named_children:
+                        if argument.type != "selector_expression":
+                            continue
+                        callback = simplify_callee(text_of(builder.source, argument))
+                        if not _is_ref_like(callback):
+                            continue
+                        builder.add_edge(
+                            source_node,
+                            EdgeKind.CALLS,
+                            target_ref=callback,
+                            line=line_of(argument),
+                            confidence=0.7,
+                            metadata={
+                                "raw": compact_text(text_of(builder.source, argument), 160),
+                                "callback": True,
+                            },
+                        )
             elif node.type == "composite_literal":
                 type_node = node.child_by_field_name("type")
                 if type_node is None:
                     continue
                 ref = simplify_callee(text_of(builder.source, type_node))
-                if ref:
+                if _is_ref_like(ref):
                     builder.add_edge(
                         source_node,
                         EdgeKind.CALLS,
