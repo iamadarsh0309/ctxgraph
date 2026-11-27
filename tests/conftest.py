@@ -8,7 +8,6 @@ import pytest
 
 from ctxgraph.pipeline import build_project
 
-
 PROJECT_FILES: dict[str, str] = {
     ".gitignore": "ignored_git.py\n",
     ".ctxgraphignore": "ignored_ctx.py\n",

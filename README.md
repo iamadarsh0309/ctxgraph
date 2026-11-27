@@ -1,5 +1,7 @@
 # ctxgraph
 
+[![CI](https://github.com/iamadarsh0309/ctxgraph/actions/workflows/ci.yml/badge.svg)](https://github.com/iamadarsh0309/ctxgraph/actions/workflows/ci.yml)
+
 **Local-first codebase context graph and MCP server.**
 
 `ctxgraph` indexes a local repository with tree-sitter, materializes a code graph in
@@ -408,15 +410,39 @@ reported. The target is never dropped.
 | Python | `.py`, `.pyi` | Modules, classes, functions, methods, tests, imports, calls, inheritance, decorators/deprecation, docstrings. |
 | TypeScript | `.ts`, `.tsx` | Classes, interfaces, functions, methods, tests, imports/exports, calls, inheritance/implements, JSX calls. |
 | JavaScript | `.js`, `.jsx`, `.mjs`, `.cjs` | Functions, classes, methods, imports/exports, calls, JSX calls. |
-| Go | `.go` | Packages, structs, interfaces, functions, methods with receivers, imports/aliases, calls, embedding, tests. |
+| Go | `.go` | Packages, structs, interfaces, functions, methods with receivers, imports/aliases, calls, receiver/field/parameter type inference, callback references, structural interface dispatch, embedding, tests. |
 
 Markdown, configuration, and data files are not indexed.
+
+## Continuous integration and release
+
+`.github/workflows/ci.yml` runs on every push to `main` and on pull requests:
+
+- Ruff lint (`uv run ruff check src tests`);
+- pytest on Linux with Python 3.11, 3.12, and 3.13;
+- pytest on macOS and Windows with Python 3.13;
+- a self-index smoke test (`ctxgraph build` plus `ctxgraph audit`);
+- sdist/wheel builds, a wheel-install smoke test, and artifact upload.
+
+`.github/workflows/release.yml` runs for tags matching `v*`. It builds and
+smoke-tests the distributions, publishes them to a GitHub Release, and can publish to
+PyPI using trusted publishing. PyPI publishing is opt-in: set the repository variable
+`PUBLISH_TO_PYPI` to `true` and configure a PyPI trusted publisher for the `pypi`
+environment.
+
+To cut a release:
+
+```console
+git tag v0.1.0
+git push origin v0.1.0
+```
 
 ## Development
 
 ```console
 uv sync --extra dev
 uv run pytest -q
+uv run ruff check src tests
 ```
 
 The test suite builds temporary fixture repositories and covers parser extraction,
