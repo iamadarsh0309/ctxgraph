@@ -1,0 +1,19 @@
+# ctxgraph output
+.ctxgraph/
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+dist/
+build/
+*.egg-info/
+# Editors / OS
+.DS_Store
+.idea/
+.vscode/
+# Node
+node_modules/
